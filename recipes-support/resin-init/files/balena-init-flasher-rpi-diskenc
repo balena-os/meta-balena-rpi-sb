@@ -68,7 +68,7 @@ otp_write_key() {
         _count=$((_count + 1))
     done
 
-    vcmailbox 0x38081 40 40 0 8 ${_key_params} || fail "Failed to write key"
+    vcmailbox 0x38081 40 40 0 8 ${_key_params} >/dev/null || fail "Failed to write key"
     if [ "$(otp_read_key)" != "${_key}" ]; then
         fail "Key validation failed"
     fi
