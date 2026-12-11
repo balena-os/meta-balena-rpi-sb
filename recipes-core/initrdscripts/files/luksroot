@@ -1,0 +1,162 @@
+#!/bin/sh
+
+# Runs after 74-abroot and before 90-rootfs.
+#
+# The boot picks its root filesystem by label. Someone who can rewrite the
+# disk, but not the signed boot files, can add their own filesystem with
+# that label and have it booted under our signed kernel.
+#
+# Only mount a root that cryptsetup just unlocked. The bootloader knows
+# the slot (A or B) and uses that unlocked root. After kexec the next
+# kernel is told a filesystem UUID; mount it only if that UUID is one of
+# the unlocked roots.
+
+# shellcheck disable=SC1091
+. /usr/libexec/os-helpers-logging
+. /usr/libexec/os-helpers-fs
+. /usr/libexec/os-helpers-sb
+
+luksroot_enabled() {
+    # shellcheck disable=SC2154
+    if [ "${bootparam_flasher}" = "true" ]; then
+        return 1
+    fi
+    is_secured
+}
+
+# Print $1 when it is a single UUID, PARTUUID, or label.
+# The label scan can put two ids in bootparam_root, separated by a
+# newline or a space. Reject that.
+single_root_value() {
+    [ -n "$1" ] || return 1
+    case "$1" in
+        *" "*|*'
+'*) return 1 ;;
+    esac
+    printf '%s\n' "$1"
+}
+
+# Print the block device 90-rootfs would mount for this spec.
+# No by-state/active fallback: that link is chosen by label.
+resolve_root_dev() {
+    _spec="$1"
+    case "${_spec}" in
+        UUID=*)
+            _id=$(single_root_value "${_spec#UUID=}") || return 1
+            _path="/dev/disk/by-uuid/${_id}"
+            ;;
+        PARTUUID=*)
+            _id=$(single_root_value "${_spec#PARTUUID=}") || return 1
+            _path="/dev/disk/by-partuuid/${_id}"
+            ;;
+        LABEL=*)
+            _id=$(single_root_value "${_spec#LABEL=}") || return 1
+            _path=$(get_state_path_from_label "${_id}") || return 1
+            echo "$(get_dev_fstype "${_path}")" | grep -q ext4 || return 1
+            ;;
+        "")
+            return 1
+            ;;
+        *)
+            _path="${_spec}"
+            ;;
+    esac
+    [ -e "${_path}" ] || return 1
+    printf '%s\n' "${_path}"
+}
+
+# $1 is the block device about to be mounted. Print the cryptsetup mapper
+# when that device is the mapper opened for a LUKS root slot.
+root_on_opened_luks() {
+    _dev="$1"
+    [ -b "${_dev}" ] || return 1
+
+    # lsblk leaves PKNAME empty when the mapper is the only device listed.
+    # The partition it was opened from is a sysfs slave of the dm device.
+    _dev_kname="$(lsblk -nldo kname "${_dev}" | awk 'NF { print; exit }')"
+    _pk="$(ls "/sys/block/${_dev_kname}/slaves" 2>/dev/null | awk 'NF { print; exit }')"
+    [ -n "${_pk}" ] || return 1
+    [ "$(lsblk -nldo fstype "/dev/${_pk}" | awk 'NF { print; exit }')" = "crypto_LUKS" ] || return 1
+
+    _luks="$(lsblk -nldo uuid "/dev/${_pk}" | awk 'NF { print; exit }')"
+    [ -n "${_luks}" ] || return 1
+    _mapper="/dev/mapper/luks-${_luks}"
+    [ -b "${_mapper}" ] || return 1
+
+    _map_kname="$(lsblk -nldo kname "${_mapper}" | awk 'NF { print; exit }')"
+    [ "${_dev_kname}" = "${_map_kname}" ] || return 1
+
+    case "$(lsblk -nldo label "${_dev}" | awk 'NF { print; exit }')" in
+        resin-rootA|resin-rootB|balena-rootA|balena-rootB) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "${_mapper}"
+}
+
+# Print the cryptsetup mapper for root slot A or B.
+# Return 2 when more than one mapper matches that slot.
+opened_luks_root() {
+    _part="$1"
+    _found=""
+    for _cand in /dev/mapper/luks-*; do
+        [ -b "${_cand}" ] || continue
+        _label="$(lsblk -nldo label "${_cand}" | awk 'NF { print; exit }')"
+        case "${_label}" in
+            resin-root"${_part}"|balena-root"${_part}") ;;
+            *) continue ;;
+        esac
+        _mapper=$(root_on_opened_luks "${_cand}") || continue
+        [ -n "${_found}" ] && return 2
+        _found="${_mapper}"
+    done
+    [ -n "${_found}" ] || return 1
+    printf '%s\n' "${_found}"
+}
+
+# Bootloader path. abroot exported ROOT_PART; ignore the label UUID it set.
+# cryptsetup has already waited for the mappers, so try once.
+pin_opened_slot() {
+    _part="$1"
+    _dev=$(opened_luks_root "${_part}")
+    _rc=$?
+    if [ "${_rc}" -eq 2 ]; then
+        fail "more than one opened root ${_part}"
+    fi
+    if [ "${_rc}" -ne 0 ] || [ ! -b "${_dev}" ]; then
+        fail "opened LUKS root ${_part} is missing"
+    fi
+    export bootparam_root="${_dev}"
+    info "Using ${bootparam_root} as opened LUKS root ${_part}"
+}
+
+luksroot_run() {
+    # Set by 74-abroot in this shell. Absent after kexec.
+    case "${ROOT_PART}" in
+        A|B)
+            pin_opened_slot "${ROOT_PART}"
+            return
+            ;;
+    esac
+
+    # shellcheck disable=SC2154
+    delay=${bootparam_rootdelay:-1}
+    timeout=${bootparam_roottimeout:-5}
+    C=0
+    while true; do
+        if [ $(( C * delay )) -gt "$timeout" ]; then
+            fail "root ${bootparam_root} is not an opened LUKS root"
+        fi
+
+        _dev=$(resolve_root_dev "${bootparam_root}") || _dev=""
+        if [ -n "${_dev}" ]; then
+            _mapper=$(root_on_opened_luks "${_dev}") || fail "root ${bootparam_root} is not an opened LUKS root"
+            export bootparam_root="${_mapper}"
+            info "Using ${bootparam_root} as opened LUKS root"
+            return 0
+        fi
+
+        debug "Sleeping for ${delay} second(s) to wait for root to settle..."
+        sleep "$delay"
+        C=$(( C + 1 ))
+    done
+}
