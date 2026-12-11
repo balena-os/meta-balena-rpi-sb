@@ -1,0 +1,33 @@
+#!/bin/sh
+# 89-luksroot: on a locked device, only mount a root that is an opened LUKS mapping.
+# Installed in both the bootloader initramfs and the balenaOS initramfs.
+
+# shellcheck disable=SC1091
+. /usr/libexec/os-helpers-logging
+. /usr/libexec/os-helpers-fs
+. /usr/libexec/os-helpers-sb
+
+luksroot_enabled() {
+    # shellcheck disable=SC2154
+    [ "${bootparam_flasher}" = "true" ] && return 1
+    is_secured
+}
+
+luksroot_run() {
+    # shellcheck disable=SC2154
+    case "${bootparam_root}" in
+        UUID=*) _luksroot_link="/dev/disk/by-uuid/${bootparam_root#UUID=}" ;;
+        *) fail "luksroot: unexpected root '${bootparam_root}'" ;;
+    esac
+    wait4file "${_luksroot_link}" 50 || fail "luksroot: ${_luksroot_link} not found"
+
+    _luksroot_kname=$(basename "$(readlink -f "${_luksroot_link}")")
+    case "$(cat "/sys/block/${_luksroot_kname}/dm/uuid" 2>/dev/null)" in
+        CRYPT-LUKS*) ;;
+        *) fail "luksroot: root ${_luksroot_kname} is not an opened LUKS volume" ;;
+    esac
+
+    # Pin the exact device so 90-rootfs cannot re-resolve the UUID elsewhere.
+    export bootparam_root="/dev/${_luksroot_kname}"
+    info "luksroot: using ${bootparam_root}"
+}
