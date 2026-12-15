@@ -48,6 +48,9 @@ cryptsetup_enabled() {
 }
 
 cryptsetup_run() {
+    # Die if anything fails here
+    set -e
+
     TMP_MOUNT_DIR=$(mktemp -d)
 
     boot_part_assert
@@ -85,4 +88,7 @@ cryptsetup_run() {
     rm -f "$PASSPHRASE_FILE"
     umount "$TMP_MOUNT_DIR"
     rmdir "$TMP_MOUNT_DIR"
+
+    # Revert dying on error
+    set +e
 }
