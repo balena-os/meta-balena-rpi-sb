@@ -54,11 +54,31 @@ cryptsetup_run() {
 
     mount "$BALENA_NONENC_BOOT_DEV" "$TMP_MOUNT_DIR"
 
-    PASSPHRASE_FILE=$(mktemp -u)
-    if ! otp_read_key | gpg --decrypt --batch --pinentry-mode loopback \
-            --passphrase-fd 0 -o "$PASSPHRASE_FILE" "${TMP_MOUNT_DIR}/balena-luks.enc"; then
+    PASSPHRASE_FILE=$(mktemp)
+    GPG_HOME=$(mktemp -d)
+    GPG_STATUS=$(mktemp)
+    chmod 700 "$GPG_HOME"
+
+    otp_read_key | GNUPGHOME="$GPG_HOME" gpg --no-options --batch \
+        --pinentry-mode loopback --no-symkey-cache \
+        --passphrase-fd 0 --status-fd 3 \
+        --yes -o "$PASSPHRASE_FILE" \
+        --decrypt "${TMP_MOUNT_DIR}/balena-luks.enc" 3>"$GPG_STATUS"
+    GPG_RC=$?
+
+    # Only accept output that gpg decrypted and integrity-checked.
+    # A plain (unencrypted) packet also exits 0 but never emits DECRYPTION_OKAY.
+    if [ "$GPG_RC" -ne 0 ] || ! grep -qx '\[GNUPG:\] DECRYPTION_OKAY' "$GPG_STATUS"; then
+        GPG_FAILED=1
+    fi
+
+    gpgconf --homedir "$GPG_HOME" --kill gpg-agent 2>/dev/null
+    rm -rf "$GPG_HOME" "$GPG_STATUS"
+
+    if [ -n "$GPG_FAILED" ]; then
+        rm -f "$PASSPHRASE_FILE"
         umount "$TMP_MOUNT_DIR"
-        fail "Failed to decrypt LUKS passphrase"
+        fail "Failed to decrypt or authenticate LUKS passphrase"
     fi
 
     luks_parts_premount_assert
