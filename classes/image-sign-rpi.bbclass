@@ -114,6 +114,8 @@ do_balena_signed_bootgen_and_deploy() {
     hup_sanity_check
 }
 
+# do_sign_rsa needs SIGN_API_KEY in the task environment
+do_balena_signed_bootgen_and_deploy[prefuncs] += "sign_api_env"
 do_balena_signed_bootgen_and_deploy[network] = "1"
 do_balena_signed_bootgen_and_deploy[depends] += " \
     dosfstools-native:do_populate_sysroot \
