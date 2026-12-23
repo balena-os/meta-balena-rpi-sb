@@ -8,3 +8,6 @@ do_install:append() {
      cp -av ${S}/secure-boot-msd/bootcode4.bin ${D}/secure-boot-msd/bootcode4.bin
   fi
 }
+
+# do_sign_rsa needs SIGN_API_KEY in the task environment
+do_install[prefuncs] += "sign_api_env"

@@ -36,6 +36,8 @@ do_compile:append() {
     fi
 }
 
+# do_sign_rsa needs SIGN_API_KEY in the task environment
+do_compile[prefuncs] += "sign_api_env"
 do_compile[network] = "1"
 do_compile[depends] += " \
     curl-native:do_populate_sysroot \
